@@ -93,16 +93,30 @@ runs:
   steps:
     - id: resolve
       shell: bash
+      env:
+        NEX_INPUTS_VERSION: ${{ inputs.version }}
+        NEX_GITHUB_ACTION_REF: ${{ github.action_ref }}
+        NEX_INPUTS_BASE_REF: ${{ inputs.base-ref }}
+        NEX_GITHUB_EVENT_PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        NEX_INPUTS_HEAD_REF: ${{ inputs.head-ref }}
+        NEX_GITHUB_EVENT_PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        NEX_INPUTS_INSTALL_DIR: ${{ inputs.install-dir }}
       run: |
         set -euo pipefail
 
-        version="${{ inputs.version }}"
+        version="$NEX_INPUTS_VERSION"
+        for value in "$version" "$NEX_INPUTS_BASE_REF" "$NEX_INPUTS_HEAD_REF" "$NEX_INPUTS_INSTALL_DIR"; do
+          if [[ "$value" =~ [[:cntrl:]] ]]; then
+            echo "error: expected single-line action inputs" >&2
+            exit 1
+          fi
+        done
         if [ -z "$version" ]; then
-          action_ref="${{ github.action_ref }}"
+          action_ref="$NEX_GITHUB_ACTION_REF"
           if printf '%s' "$action_ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             version="$action_ref"
           else
-            manifest="${{ github.action_path }}/crates/nex-cli/Cargo.toml"
+            manifest="$GITHUB_ACTION_PATH/crates/nex-cli/Cargo.toml"
             version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$manifest" | head -n 1)
           fi
         fi
@@ -113,14 +127,14 @@ runs:
           exit 1
         fi
 
-        base_ref="${{ inputs.base-ref }}"
+        base_ref="$NEX_INPUTS_BASE_REF"
         if [ -z "$base_ref" ]; then
-          base_ref="${{ github.event.pull_request.base.sha }}"
+          base_ref="$NEX_GITHUB_EVENT_PULL_REQUEST_BASE_SHA"
         fi
 
-        head_ref="${{ inputs.head-ref }}"
+        head_ref="$NEX_INPUTS_HEAD_REF"
         if [ -z "$head_ref" ]; then
-          head_ref="${{ github.event.pull_request.head.sha }}"
+          head_ref="$NEX_GITHUB_EVENT_PULL_REQUEST_HEAD_SHA"
         fi
 
         if [ -z "$base_ref" ] || [ -z "$head_ref" ]; then
@@ -128,7 +142,7 @@ runs:
           exit 1
         fi
 
-        install_dir="${{ inputs.install-dir }}"
+        install_dir="$NEX_INPUTS_INSTALL_DIR"
         if [ -z "$install_dir" ]; then
           install_dir="$RUNNER_TEMP/nexum-graph/bin"
         fi
@@ -142,24 +156,36 @@ runs:
 
     - name: Install Nexum Graph
       shell: bash
+      env:
+        NEX_STEPS_RESOLVE_OUTPUTS_VERSION: ${{ steps.resolve.outputs.version }}
+        NEX_STEPS_RESOLVE_OUTPUTS_INSTALL_DIR: ${{ steps.resolve.outputs.install_dir }}
       run: |
         set -euo pipefail
-        bash "${{ github.action_path }}/install.sh" \
-          --version "${{ steps.resolve.outputs.version }}" \
-          --install-dir "${{ steps.resolve.outputs.install_dir }}" \
+        bash "$GITHUB_ACTION_PATH/install.sh" \
+          --version "$NEX_STEPS_RESOLVE_OUTPUTS_VERSION" \
+          --install-dir "$NEX_STEPS_RESOLVE_OUTPUTS_INSTALL_DIR" \
           --force
 
     - id: run-check
       shell: bash
+      env:
+        NEX_INPUTS_REPO_PATH: ${{ inputs.repo-path }}
+        NEX_STEPS_RESOLVE_OUTPUTS_BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+        NEX_STEPS_RESOLVE_OUTPUTS_HEAD_REF: ${{ steps.resolve.outputs.head_ref }}
+        NEX_INPUTS_FORMAT: ${{ inputs.format }}
+        NEX_INPUTS_GATE_MODE: ${{ inputs.gate-mode }}
+        NEX_STEPS_RESOLVE_OUTPUTS_INSTALL_DIR: ${{ steps.resolve.outputs.install_dir }}
+        NEX_INPUTS_HTML_REPORT_PATH: ${{ inputs.html-report-path }}
+        NEX_INPUTS_SARIF_REPORT_PATH: ${{ inputs.sarif-report-path }}
       run: |
         set -euo pipefail
 
-        repo_path="${{ inputs.repo-path }}"
-        base_ref="${{ steps.resolve.outputs.base_ref }}"
-        head_ref="${{ steps.resolve.outputs.head_ref }}"
-        format="${{ inputs.format }}"
-        gate_mode="${{ inputs.gate-mode }}"
-        nex_bin="${{ steps.resolve.outputs.install_dir }}/nex"
+        repo_path="$NEX_INPUTS_REPO_PATH"
+        base_ref="$NEX_STEPS_RESOLVE_OUTPUTS_BASE_REF"
+        head_ref="$NEX_STEPS_RESOLVE_OUTPUTS_HEAD_REF"
+        format="$NEX_INPUTS_FORMAT"
+        gate_mode="$NEX_INPUTS_GATE_MODE"
+        nex_bin="$NEX_STEPS_RESOLVE_OUTPUTS_INSTALL_DIR/nex"
         case "$gate_mode" in
           strict|errors-only|advisory) ;;
           *)
@@ -174,8 +200,8 @@ runs:
           *) summary_ext="txt" ;;
         esac
         summary_file="$RUNNER_TEMP/nex-check-report.$summary_ext"
-        html_file="${{ inputs.html-report-path }}"
-        sarif_file="${{ inputs.sarif-report-path }}"
+        html_file="$NEX_INPUTS_HTML_REPORT_PATH"
+        sarif_file="$NEX_INPUTS_SARIF_REPORT_PATH"
         insights_file="$RUNNER_TEMP/nex-check-insights.json"
         if [ -z "$html_file" ]; then
           html_file="$RUNNER_TEMP/nex-check-report.html"
@@ -184,6 +210,12 @@ runs:
           sarif_file="$RUNNER_TEMP/nex-check-report.sarif.json"
         fi
 
+        for path in "$html_file" "$sarif_file"; do
+          if [[ "$path" =~ [[:cntrl:]] ]]; then
+            echo "error: expected single-line report paths" >&2
+            exit 1
+          fi
+        done
         mkdir -p "$(dirname "$summary_file")" "$(dirname "$html_file")" "$(dirname "$sarif_file")" "$(dirname "$insights_file")"
 
         if ! git -C "$repo_path" rev-parse --verify "${base_ref}^{commit}" >/dev/null 2>&1; then
@@ -200,7 +232,7 @@ runs:
         "$nex_bin" check "$base_ref" "$head_ref" --repo-path "$repo_path" --format "$format" > "$summary_file" 2>&1
         summary_status=$?
         if [ "$format" = "html" ]; then
-          cp "$summary_file" "$html_file"
+          if [ "$summary_file" != "$html_file" ]; then cp "$summary_file" "$html_file" || exit 1; fi
           html_status=$summary_status
         else
           "$nex_bin" check "$base_ref" "$head_ref" --repo-path "$repo_path" --format html > "$html_file" 2>&1
@@ -268,23 +300,26 @@ runs:
           esac
         fi
 
-        eval "$(
-          python - "$insights_file" <<'PY'
+        # Read the four values as data. A failed parser must also fail advisory runs.
+        risk_fields=$(python - "$insights_file" <<'PY'
         import json
-        import shlex
         import sys
 
-        insights_path = sys.argv[1]
-        with open(insights_path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-
-        merge_risk = payload["merge_risk"]
-        print(f"risk_score={merge_risk['score']}")
-        print(f"risk_label={shlex.quote(merge_risk['label'])}")
-        print(f"blocking_conflicts={merge_risk['blocking_conflicts']}")
-        print(f"warning_conflicts={merge_risk['warning_conflicts']}")
+        with open(sys.argv[1], "r", encoding="utf-8") as handle:
+            risk = json.load(handle)["merge_risk"]
+        for field in ("score", "label", "blocking_conflicts", "warning_conflicts"):
+            value = str(risk[field])
+            if not value or len(value.splitlines(keepends=True)) != 1 or "\n" in value or "\r" in value:
+                raise ValueError(f"invalid merge_risk.{field}")
+            print(value)
         PY
-        )"
+        )
+        {
+          IFS= read -r risk_score
+          IFS= read -r risk_label
+          IFS= read -r blocking_conflicts
+          IFS= read -r warning_conflicts
+        } <<< "$risk_fields"
 
         cat "$summary_file"
         {

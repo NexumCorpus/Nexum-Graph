@@ -67,7 +67,7 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
     steps:
       - name: Checkout
@@ -95,6 +95,9 @@ jobs:
 
       - name: Build nex-lsp
         run: cargo build --release --locked -p nex-lsp --bin nex-lsp --target ${{ matrix.target }}
+
+      - name: Exercise the CLI and language server before packaging
+        run: python tools/smoke_pair.py target/${{ matrix.target }}/release ${{ needs.prepare.outputs.version }}
 
       - name: Package release bundle
         shell: bash

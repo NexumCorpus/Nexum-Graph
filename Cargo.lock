@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "nex-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "blake3",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "nex-lsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "futures-util",

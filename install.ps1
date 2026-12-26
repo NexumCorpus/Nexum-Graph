@@ -32,6 +32,7 @@ function Resolve-Version([string]$Candidate, [string]$ReleaseBaseUrl, [string]$A
     }
 
     $response = Invoke-RestMethod `
+        -UseBasicParsing `
         -Uri $ApiUrl `
         -Headers @{
             "User-Agent" = "nexum-graph-installer"
@@ -55,6 +56,7 @@ function Resolve-Target() {
 
 function Download-File([string]$Url, [string]$Destination) {
     Invoke-WebRequest `
+        -UseBasicParsing `
         -Uri $Url `
         -OutFile $Destination `
         -Headers @{
@@ -73,8 +75,79 @@ function Get-ExpectedChecksum([string]$ChecksumFile, [string]$AssetName) {
 }
 
 function Ensure-OverwriteAllowed([string]$Path, [switch]$AllowOverwrite) {
-    if ((Test-Path -LiteralPath $Path) -and -not $AllowOverwrite) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $Item = Get-Item -LiteralPath $Path -Force
+    if ($Item.PSIsContainer -or ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Fail "Expected a regular file at $Path"
+    }
+    if (-not $AllowOverwrite) {
         Fail "Refusing to overwrite $Path without -Force"
+    }
+    if ($Item.IsReadOnly) { Fail "Cannot replace a read-only file at $Path" }
+}
+
+function Install-BinaryPair([string]$Bundle, [string]$Directory, [string]$ExpectedVersion, [switch]$AllowOverwrite) {
+    $Names = @("nex.exe", "nex-lsp.exe")
+    $Stage = Join-Path $Directory ".nex-install"
+    # Do not take over a staging directory from another or interrupted install.
+    if (Test-Path -LiteralPath $Stage) {
+        Fail "Check for an active or interrupted install in $Stage before retrying."
+    }
+    New-Item -ItemType Directory -Path $Stage -ErrorAction Stop | Out-Null
+    $Replacing = $false
+    try {
+        foreach ($Name in $Names) {
+            $Source = Join-Path $Bundle $Name
+            if (-not (Test-Path -LiteralPath $Source -PathType Leaf) -or
+                ((Get-Item -LiteralPath $Source -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                Fail "Missing or invalid binary in archive: $Name"
+            }
+            Ensure-OverwriteAllowed -Path (Join-Path $Directory $Name) -AllowOverwrite:$AllowOverwrite
+        }
+
+        foreach ($Name in $Names) {
+            $Staged = Join-Path $Stage $Name
+            [System.IO.File]::Copy((Join-Path $Bundle $Name), $Staged)
+            $Expected = "$([System.IO.Path]::GetFileNameWithoutExtension($Name)) $ExpectedVersion"
+            $Reported = @(& $Staged --version)
+            if ($LASTEXITCODE -ne 0) { Fail "$Name --version failed" }
+            if ($Reported.Count -ne 1 -or $Reported[0] -cne $Expected) {
+                Fail "Expected '$Expected', got '$Reported'"
+            }
+        }
+
+        $Replacing = $true
+        foreach ($Name in $Names) {
+            $Destination = Join-Path $Directory $Name
+            $Staged = Join-Path $Stage $Name
+            if (Test-Path -LiteralPath $Destination) {
+                Ensure-OverwriteAllowed -Path $Destination -AllowOverwrite:$AllowOverwrite
+                [System.IO.File]::Replace($Staged, $Destination, (Join-Path $Stage "old-$Name"))
+            } else {
+                [System.IO.File]::Move($Staged, $Destination)
+            }
+        }
+        $Replacing = $false
+    }
+    finally {
+        $KeepStage = $false
+        if ($Replacing) {
+            foreach ($Name in $Names) {
+                try {
+                    $Backup = Join-Path $Stage "old-$Name"
+                    $Destination = Join-Path $Directory $Name
+                    if ([System.IO.File]::Exists($Backup)) {
+                        [System.IO.File]::Copy($Backup, $Destination, $true)
+                    } elseif (-not [System.IO.File]::Exists((Join-Path $Stage $Name))) {
+                        [System.IO.File]::Delete($Destination)
+                    }
+                } catch {
+                    $KeepStage = $true
+                    Write-Warning "Rollback incomplete for $Name. Recovery files remain in $Stage"
+                }
+            }
+        }
+        if (-not $KeepStage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
     }
 }
 
@@ -121,18 +194,11 @@ try {
         Fail "Release archive did not contain a bundle directory."
     }
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-    foreach ($Binary in @("nex.exe", "nex-lsp.exe")) {
-        $SourcePath = Join-Path $BundleRoot.FullName $Binary
-        if (-not (Test-Path -LiteralPath $SourcePath)) {
-            Fail "Missing binary in archive: $Binary"
-        }
-
-        $DestinationPath = Join-Path $InstallDir $Binary
-        Ensure-OverwriteAllowed -Path $DestinationPath -AllowOverwrite:$Force
-        Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
-    }
+    if (-not $InstallDir) { Fail "Install directory cannot be empty" }
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    [System.IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+    Install-BinaryPair -Bundle $BundleRoot.FullName -Directory $InstallDir `
+        -ExpectedVersion $ResolvedVersion -AllowOverwrite:$Force
 
     Write-Host "Installed nex.exe and nex-lsp.exe to $InstallDir"
 

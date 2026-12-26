@@ -31,6 +31,11 @@ jobs:
       - name: Validate canonical project facts
         run: python tools/project_facts.py check-readme
 
+      - name: Exercise repository tools offline
+        run: |
+          python -m unittest discover -s tools -p 'test_action_contracts.py'
+          python -m unittest discover -s tools -p 'test_github_release_watch.py'
+
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -40,7 +45,7 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - macos-14
+          - macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -164,11 +169,14 @@ jobs:
           )
           PY
 
+      - name: Exercise partial install and rollback cases
+        run: python -m unittest discover -s tools -p "test_installers.py"
+
       - name: Smoke test install.sh
         if: matrix.shell_kind == 'unix'
         shell: bash
         run: |
-          python -m http.server 8765 --directory release-fixtures >server.log 2>&1 &
+          python -m http.server 8765 --bind 127.0.0.1 --directory release-fixtures >server.log 2>&1 &
           server_pid=$!
           trap 'kill "$server_pid"' EXIT
           sleep 2
@@ -182,7 +190,7 @@ jobs:
         if: matrix.shell_kind == 'windows'
         shell: pwsh
         run: |
-          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "release-fixtures" -PassThru
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "release-fixtures" -WindowStyle Hidden -PassThru
           try {
             Start-Sleep -Seconds 2
             $env:NEXUM_GRAPH_RELEASE_BASE_URL = "http://127.0.0.1:8765"
@@ -194,3 +202,54 @@ jobs:
           finally {
             Stop-Process -Id $server.Id -Force
           }
+
+      - name: Run both installed binaries against a temporary repo and editor buffer
+        run: python tools/smoke_pair.py .smoke/bin ${{ env.RELEASE_VERSION }}
+
+      - name: Leave the two clean merges available for the composite action
+        if: matrix.shell_kind == 'unix'
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import runpy
+          repo = Path(".smoke/invoices")
+          repo.mkdir()
+          demo = runpy.run_path("examples/merge-risk-demo.py")
+          demo["demonstrate"](repo.resolve(), str(Path(".smoke/bin/nex").resolve()), True)
+          PY
+
+      - name: Report the broken invoice in advisory mode
+        if: matrix.shell_kind == 'unix'
+        id: invoice
+        uses: ./
+        env:
+          NEXUM_GRAPH_RELEASE_BASE_URL: file://${{ github.workspace }}/release-fixtures
+        with:
+          repo-path: .smoke/invoices
+          base-ref: tax
+          head-ref: invoice
+          gate-mode: advisory
+
+      - name: Verify the action reported the error and kept it advisory
+        if: matrix.shell_kind == 'unix'
+        shell: bash
+        env:
+          STATUS: ${{ steps.invoice.outputs.gate-status }}
+          VER: ${{ steps.invoice.outputs.version }}
+          REPORT: ${{ steps.invoice.outputs.sarif-report-path }}
+        run: |
+          test "$VER" = "v$RELEASE_VERSION"
+          test "$STATUS" = "advisory-error"
+          python -c 'import json, os; assert json.load(open(os.environ["REPORT"]))["runs"][0]["results"]'
+
+      - name: Let the unrelated same-name invoice through in strict mode
+        if: matrix.shell_kind == 'unix'
+        uses: ./
+        env:
+          NEXUM_GRAPH_RELEASE_BASE_URL: file://${{ github.workspace }}/release-fixtures
+        with:
+          repo-path: .smoke/invoices
+          base-ref: tax
+          head-ref: stats-only
+          gate-mode: strict

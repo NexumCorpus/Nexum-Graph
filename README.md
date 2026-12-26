@@ -64,14 +64,16 @@ that supports `merge-tree --write-tree`. It prints the path of a repo you can ex
 
 ### Install or build
 
-The [v0.2.0 release](https://github.com/NexumCorpus/Nexum-Graph/releases/tag/v0.2.0)
+The [v0.2.1 release](https://github.com/NexumCorpus/Nexum-Graph/releases/tag/v0.2.1)
 contains `nex`, `nex-lsp`, checksums and a VS Code extension. Choose Windows x64,
-Linux x64, or macOS for Intel or Apple Silicon. The Linux v0.2.0 binary requires
-glibc 2.38 or newer. On older systems, build from source.
+Linux x64, or macOS for Intel or Apple Silicon. The Linux v0.2.1 binary requires
+glibc 2.35 or newer. On older systems, build from source.
 
 From a clone, review and run [install.sh](./install.sh) with `sh install.sh`
 or [install.ps1](./install.ps1) with `.\install.ps1` in PowerShell. These
-install the latest published release.
+install the latest published release. For a specific version, pass
+`--version v0.2.1` or `-Version v0.2.1`. Review the destination first.
+See [safe upgrades and recovery](./RELEASING.md#upgrading-an-installed-pair).
 
 **To try the changes on main**, use stable Rust with a C compiler and Git.
 This builds the local CLI without installing it.
@@ -86,7 +88,8 @@ python examples/merge-risk-demo.py --nex target/debug/nex
 On Windows the executable is `target\debug\nex.exe`. See [NEWS.md](./NEWS.md)
 for the difference between main and the release.
 
-For a harder case, run the **source build** against two functions named `total`.
+For a harder case, run **0.2.1 or newer** against two functions named `total`.
+With the release on PATH, omit `--nex target/debug/nex`.
 
 ```sh
 python examples/merge-risk-demo.py --nex target/debug/nex --same-name
@@ -148,13 +151,14 @@ documents an earlier small study with planted breaks. See the
 ## GitHub Actions
 
 Start in advisory mode while reviewing findings on your own pull requests.
-`nex github init --gate-mode advisory` writes a workflow into the current repo.
+`nex github init --gate-mode advisory --no-pr-comment --no-sarif` writes a workflow into the current repo.
 Inspect it with `nex github status`. Review the requested permissions and run a
 trial PR before requiring a passing check.
 
 The [reusable workflow](./.github/workflows/reusable-semantic-check.yml)
-can publish a PR comment and upload SARIF. This example pins the release and
-keeps warnings advisory.
+can publish a PR comment and upload SARIF. This GitHub.com example uses both.
+Enable code scanning first. For a report with read-only permissions, use the
+[advisory example](./docs/github-rollout.md#advisory).
 
 ```yaml
 name: Semantic check
@@ -165,7 +169,7 @@ permissions:
   security-events: write
 jobs:
   review:
-    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.0
+    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.1
     with:
       gate-mode: errors-only
       post-pr-comment: true
@@ -214,7 +218,7 @@ python tools/project_facts.py check-readme
 - Guided first run via `nex start`
 - TypeScript, Python, and Rust semantic extraction
 - Semantic diff, coordination, validation, event log, HTTP server, and LSP integration
-- 345 source-defined automated tests (299 Rust, 46 Python)
+- 346 source-defined automated tests (300 Rust, 46 Python)
 - MIT licensed
 <!-- project-facts:end -->
 

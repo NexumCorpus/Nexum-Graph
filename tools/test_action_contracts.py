@@ -11,6 +11,10 @@ class ActionContractTests(unittest.TestCase):
         content = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
 
         self.assertIn("gate-mode:", content)
+        self.assertNotIn('eval "', content)
+        self.assertIn("NEX_INPUTS_BASE_REF:", content)
+        for body in content.split("      run: |")[1:]:
+            self.assertNotIn("${{", body.split("\n    - ", 1)[0])
         self.assertIn("strict, errors-only, or advisory", content)
         self.assertIn("gate-exit-code:", content)
         self.assertIn("gate-status:", content)
@@ -23,6 +27,10 @@ class ActionContractTests(unittest.TestCase):
 
         self.assertIn("on:\n  workflow_call:", content)
         self.assertIn("uses: ./.nexum-graph-action", content)
+        self.assertIn("repository: ${{ job.workflow_repository }}", content)
+        self.assertIn("ref: ${{ job.workflow_sha }}", content)
+        self.assertNotIn("github.workflow_ref", content)
+        self.assertIn('case "$GATE_EXIT_CODE"', content)
         self.assertIn("post-pr-comment:", content)
         self.assertIn("upload-sarif:", content)
 

@@ -122,15 +122,13 @@ actual_checksum() {
     fail "missing checksum tool: install sha256sum or shasum"
 }
 
-copy_binary() {
-    source_path="$1"
-    destination_path="$2"
-    if [ -e "$destination_path" ] && [ "$FORCE" -ne 1 ]; then
-        fail "refusing to overwrite $destination_path without --force"
+check_destination() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        fail "expected a regular file at $1"
     fi
-    mkdir -p "$(dirname "$destination_path")"
-    cp "$source_path" "$destination_path"
-    chmod 755 "$destination_path" 2>/dev/null || true
+    if [ -e "$1" ] && [ "$FORCE" -ne 1 ]; then
+        fail "refusing to overwrite $1 without --force"
+    fi
 }
 
 while [ $# -gt 0 ]; do
@@ -160,12 +158,37 @@ while [ $# -gt 0 ]; do
 done
 
 need_command tar
+[ -n "$INSTALL_DIR" ] || fail "install directory cannot be empty"
+case "$INSTALL_DIR" in -*) INSTALL_DIR="./$INSTALL_DIR" ;; esac
 
 tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t nexum-graph-install)
+stage=""
+replacing=0
 cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    keep=0
+    if [ "$replacing" -eq 1 ]; then
+        # A successful rename removed the staged file. Restore just those names.
+        for name in nex nex-lsp; do
+            [ -e "$stage/$name" ] && continue
+            if [ -f "$stage/old-$name" ]; then
+                mv -f "$stage/old-$name" "$INSTALL_DIR/$name" || keep=1
+            else
+                rm -f "$INSTALL_DIR/$name" || keep=1
+            fi
+        done
+    fi
+    if [ "$keep" -eq 1 ]; then
+        printf 'error: rollback incomplete. Recover the previous binaries from %s\n' "$stage" >&2
+    elif [ -n "$stage" ]; then
+        rm -rf "$stage"
+    fi
     rm -rf "$tmp_dir"
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 release_base_url=${NEXUM_GRAPH_RELEASE_BASE_URL:-$DEFAULT_RELEASE_BASE_URL}
 release_base_url=$(printf '%s' "$release_base_url" | sed 's:/*$::')
@@ -198,13 +221,35 @@ tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR"
 BUNDLE_ROOT=$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -n "$BUNDLE_ROOT" ] || fail "release archive did not contain a bundle directory"
 
-copy_binary "$BUNDLE_ROOT/nex" "$INSTALL_DIR/nex"
-copy_binary "$BUNDLE_ROOT/nex-lsp" "$INSTALL_DIR/nex-lsp"
+mkdir -p "$INSTALL_DIR"
+# A single staging directory serializes installers and keeps renames local.
+(umask 077; mkdir "$INSTALL_DIR/.nex-install") ||
+    fail "cannot stage install. Check for an active or interrupted install in $INSTALL_DIR/.nex-install"
+stage="$INSTALL_DIR/.nex-install"
+for name in nex nex-lsp; do
+    [ -f "$BUNDLE_ROOT/$name" ] && [ ! -L "$BUNDLE_ROOT/$name" ] ||
+        fail "missing or invalid binary in archive: $name"
+    check_destination "$INSTALL_DIR/$name"
+done
 
-printf 'Installed nex and nex-lsp to %s\n' "$INSTALL_DIR"
-if command -v "$INSTALL_DIR/nex" >/dev/null 2>&1; then
-    "$INSTALL_DIR/nex" --version || true
-fi
+for name in nex nex-lsp; do
+    cp "$BUNDLE_ROOT/$name" "$stage/$name"
+    chmod 755 "$stage/$name"
+    reported=$("$stage/$name" --version </dev/null) || fail "$name --version failed"
+    [ "$reported" = "$name $VERSION" ] || fail "expected '$name $VERSION', got '$reported'"
+    if [ -f "$INSTALL_DIR/$name" ]; then
+        cp -p "$INSTALL_DIR/$name" "$stage/old-$name"
+    fi
+done
+
+replacing=1
+for name in nex nex-lsp; do
+    check_destination "$INSTALL_DIR/$name"
+    mv -f "$stage/$name" "$INSTALL_DIR/$name"
+done
+replacing=0
+
+printf 'Installed nex and nex-lsp v%s to %s\n' "$VERSION" "$INSTALL_DIR"
 
 case ":${PATH:-}:" in
     *":$INSTALL_DIR:"*) ;;

@@ -300,8 +300,15 @@ fn render_workflow(
     post_pr_comment: bool,
     upload_sarif: bool,
 ) -> String {
+    let mut permissions = String::from("  contents: read\n");
+    if post_pr_comment {
+        permissions.push_str("  pull-requests: write\n");
+    }
+    if upload_sarif {
+        permissions.push_str("  security-events: write\n");
+    }
     format!(
-        "name: {workflow_name}\n\non:\n  pull_request:\n\njobs:\n  semantic-check:\n    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v{version}\n    with:\n      format: github\n      gate-mode: {gate_mode}\n      post-pr-comment: {post_pr_comment}\n      upload-sarif: {upload_sarif}\n",
+        "name: {workflow_name}\n\non:\n  pull_request:\n\npermissions:\n{permissions}\njobs:\n  semantic-check:\n    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v{version}\n    with:\n      format: github\n      gate-mode: {gate_mode}\n      post-pr-comment: {post_pr_comment}\n      upload-sarif: {upload_sarif}\n",
         workflow_name = workflow_name,
         version = env!("CARGO_PKG_VERSION"),
         gate_mode = gate_mode,
@@ -356,5 +363,23 @@ fn gate_mode_rank(mode: &str) -> Option<u8> {
         "errors-only" => Some(1),
         "strict" => Some(2),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod caller_permissions {
+    use super::render_workflow;
+
+    #[test]
+    fn ask_only_for_the_selected_review_surfaces() {
+        for comment in [false, true] {
+            for sarif in [false, true] {
+                let yaml = render_workflow("Checking", "advisory", comment, sarif);
+                assert!(yaml.contains("\npermissions:\n  contents: read\n"));
+                assert_eq!(yaml.contains("  pull-requests: write\n"), comment);
+                assert_eq!(yaml.contains("  security-events: write\n"), sarif);
+                assert!(!yaml.contains("contents: write"));
+            }
+        }
     }
 }

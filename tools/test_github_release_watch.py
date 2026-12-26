@@ -136,6 +136,8 @@ class GitHubReleaseWatchTests(unittest.TestCase):
                 "build_release_status",
                 side_effect=[pending, ready],
             ),
+            mock.patch.object(github_release_watch, "fetch_releases", return_value=[]),
+            mock.patch.object(github_release_watch, "fetch_workflow_runs", return_value=[]),
             mock.patch.object(github_release_watch.time, "sleep"),
         ):
             result = github_release_watch.watch_release(

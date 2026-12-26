@@ -157,7 +157,7 @@ def main() -> int:
     parser.add_argument("--nex", default=os.environ.get("NEX", "nex"), help="Path to nex")
     parser.add_argument(
         "--same-name", action="store_true",
-        help="Test a second total() in another module (requires the updated source build).",
+        help="Test a second total() in another module (requires nex 0.2.1 or newer).",
     )
     args = parser.parse_args()
     binary = shutil.which(args.nex)

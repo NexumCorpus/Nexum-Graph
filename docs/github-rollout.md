@@ -1,33 +1,29 @@
 # GitHub Rollout Modes
 
-Use Nexum Graph in three stages, depending on how much merge pressure you want to apply immediately.
+Start with a read-only report on GitHub.com. The [job context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) pins the implementation to the same commit as the reusable workflow. The caller supplies the code under review. On GitHub Enterprise Server, use the [composite action](../action.yml) directly with a pinned ref, a Linux runner and full history.
 
 ## Advisory
 
-Best when a team is first evaluating semantic checks and wants visibility without blocking merges.
+Run `nex github init --gate-mode advisory --no-pr-comment --no-sarif` or save this workflow in your repository.
 
 ```yaml
 name: Semantic Check
-
-on:
-  pull_request:
-
+on: pull_request
+permissions:
+  contents: read
 jobs:
   semantic-check:
-    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.0
+    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.1
     with:
       format: github
       gate-mode: advisory
-      post-pr-comment: true
-      upload-sarif: true
+      post-pr-comment: false
+      upload-sarif: false
 ```
 
-What this does:
-- Keeps the PR comment and artifacts up to date
-- Uploads SARIF findings into GitHub code scanning
-- Never fails the workflow for semantic conflicts
+Read the artifact for a pull request with a known issue. Semantic findings stay advisory. A failed install, unavailable ref or incomplete analysis fails the job in every mode.
 
-Use this when you need data before you ask the team to respect the gate.
+The next examples also publish findings. Enable code scanning before requesting SARIF upload. Drop `security-events: write` when upload is off. Drop `pull-requests: write` when comments are off. Fork pull requests skip the comment. Use the advisory example above if the repository restricts write access.
 
 ## Errors-Only
 
@@ -39,9 +35,14 @@ name: Semantic Check
 on:
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
 jobs:
   semantic-check:
-    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.0
+    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.1
     with:
       format: github
       gate-mode: errors-only
@@ -66,9 +67,14 @@ name: Semantic Check
 on:
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
 jobs:
   semantic-check:
-    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.0
+    uses: NexumCorpus/Nexum-Graph/.github/workflows/reusable-semantic-check.yml@v0.2.1
     with:
       format: github
       gate-mode: strict
@@ -129,4 +135,6 @@ Those checks distinguish:
 - outdated Nexum Graph pin
 - advisory-only gate
 - limited review surface (PR comment or SARIF disabled)
-- fully branch-protection-ready rollout
+- configured review surfaces and gate mode
+
+These checks read the workflow file. Confirm the actual report and status on a pull request before requiring the check.
