@@ -593,6 +593,423 @@ fn conflict_callers(report: &nex_core::ConflictReport) -> Vec<String> {
     callers
 }
 
+const PRICE: &str = "def total(items):\n    return sum(items)\n";
+const TAX: &str = "def total(items, tax_cents):\n    return sum(items) + tax_cents\n";
+const STATS: &str = "def total(data, lower, upper):\n    return sum(data[lower:upper])\n";
+const INVOICE: &str =
+    "from pricing import total\n\ndef invoice():\n    return total([1200, 300])\n";
+
+/// Both branches add a statistics helper. One also changes pricing and the
+/// other introduces an invoice that calls the old API. The helper must not
+/// replace the definition we compare, regardless of Git tree walk order.
+#[test]
+fn same_named_helper_cannot_hide_or_steal_a_signature_mismatch() {
+    for (path, at_base) in [
+        ("stats.py", false),
+        ("analytics.py", false),
+        ("stats.py", true),
+    ] {
+        let (_dir, repo) = init_temp_repo();
+        write_and_stage(&repo, "pricing.py", PRICE);
+        if at_base {
+            write_and_stage(&repo, path, STATS);
+        }
+        let base = commit(&repo, "base");
+        for branch in ["tax", "invoice"] {
+            create_branch_at(&repo, branch, base);
+            write_and_stage(&repo, path, STATS);
+            if branch == "tax" {
+                write_and_stage(&repo, "pricing.py", TAX);
+            } else {
+                write_and_stage(&repo, "invoice.py", INVOICE);
+            }
+            commit(&repo, branch);
+        }
+        for (a, b) in [("tax", "invoice"), ("invoice", "tax")] {
+            let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+            assert_eq!(
+                report.exit_code(),
+                1,
+                "{a} vs {b}, {path}, at_base={at_base}"
+            );
+            assert_eq!(report.conflicts.len(), 1, "{:?}", report.conflicts);
+            let conflict = &report.conflicts[0];
+            assert_eq!(conflict.unit_a.file_path, Path::new("pricing.py"));
+            assert_eq!(conflict.unit_b.file_path, Path::new("invoice.py"));
+            assert_eq!(conflict.unit_a.name, "total");
+            assert_eq!(conflict.unit_b.name, "invoice");
+            assert_eq!(
+                conflict.kind,
+                ConflictKind::SignatureMismatch {
+                    function: conflict.unit_a.id,
+                    caller: conflict.unit_b.id
+                }
+            );
+        }
+    }
+}
+
+/// The inverse control calls stats.total, not the changed pricing.total.
+#[test]
+fn unambiguous_import_of_the_shared_helper_is_clean() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    let base = commit(&repo, "base");
+    create_branch_at(&repo, "tax", base);
+    write_and_stage(&repo, "pricing.py", TAX);
+    write_and_stage(&repo, "stats.py", STATS);
+    commit(&repo, "tax plus stats");
+    create_branch_at(&repo, "invoice", base);
+    write_and_stage(&repo, "stats.py", STATS);
+    write_and_stage(
+        &repo,
+        "invoice.py",
+        "from stats import total\n\ndef invoice():\n    return total([1200, 300], 0, 1)\n",
+    );
+    commit(&repo, "invoice uses stats");
+    for (a, b) in [("tax", "invoice"), ("invoice", "tax")] {
+        let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    }
+}
+
+#[test]
+fn competing_wildcard_import_cannot_hide_a_broken_caller() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    write_and_stage(
+        &repo,
+        "metrics.py",
+        "def total(items):\n    return max(items)\n",
+    );
+    let base = commit(&repo, "base");
+
+    create_branch_at(&repo, "tax", base);
+    write_and_stage(&repo, "pricing.py", TAX);
+    commit(&repo, "require tax");
+    create_branch_at(&repo, "invoice", base);
+    write_and_stage(
+        &repo,
+        "invoice.py",
+        "from metrics import total\nfrom pricing import *\n\ndef invoice():\n    return total([1200, 300])\n",
+    );
+    commit(&repo, "wildcard replaces the metrics import");
+
+    for (a, b) in [("tax", "invoice"), ("invoice", "tax")] {
+        let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(conflict_callers(&report), ["invoice"]);
+        let conflict = &report.conflicts[0];
+        assert!(matches!(
+            conflict.kind,
+            ConflictKind::SignatureMismatch { .. }
+        ));
+        assert_eq!(conflict.unit_a.file_path, Path::new("pricing.py"));
+        assert_eq!(conflict.unit_b.file_path, Path::new("invoice.py"));
+    }
+}
+
+#[test]
+fn identical_caller_bodies_keep_their_own_imports() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    write_and_stage(
+        &repo,
+        "metrics.py",
+        "def total(items):\n    return max(items)\n",
+    );
+    let base = commit(&repo, "base");
+    create_branch_at(&repo, "tax", base);
+    write_and_stage(&repo, "pricing.py", TAX);
+    commit(&repo, "require tax");
+    create_branch_at(&repo, "invoice", base);
+    // Same declaration, byte offset and length. Only the import differs.
+    write_and_stage(&repo, "invoice.py", INVOICE);
+    write_and_stage(&repo, "reports.py", &INVOICE.replace("pricing", "metrics"));
+    commit(&repo, "one caller per module");
+
+    for (a, b) in [("tax", "invoice"), ("invoice", "tax")] {
+        let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+        assert_eq!(conflict_callers(&report), ["invoice"]);
+        assert_eq!(
+            report.conflicts[0].unit_b.file_path,
+            Path::new("invoice.py")
+        );
+    }
+}
+
+#[test]
+fn shared_homonym_does_not_hide_a_deleted_dependency() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    let base = commit(&repo, "base");
+    create_branch_at(&repo, "branch_a", base);
+    remove_and_stage(&repo, "pricing.py");
+    write_and_stage(&repo, "stats.py", STATS);
+    commit(&repo, "remove pricing");
+    create_branch_at(&repo, "branch_b", base);
+    write_and_stage(&repo, "stats.py", STATS);
+    write_and_stage(&repo, "invoice.py", INVOICE);
+    commit(&repo, "add invoice");
+
+    for (a, b) in [("branch_a", "branch_b"), ("branch_b", "branch_a")] {
+        let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+        assert_eq!(conflict_callers(&report), ["invoice"]);
+        let conflict = &report.conflicts[0];
+        assert!(matches!(
+            conflict.kind,
+            ConflictKind::DeletedDependency { .. }
+        ));
+        assert_eq!(conflict.unit_a.file_path, Path::new("pricing.py"));
+        assert_eq!(conflict.unit_b.file_path, Path::new("invoice.py"));
+    }
+}
+
+#[test]
+fn two_independent_body_edits_to_distinct_homonyms_are_clean() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    write_and_stage(&repo, "stats.py", STATS);
+    let base = commit(&repo, "base");
+    create_branch_at(&repo, "branch_a", base);
+    write_and_stage(
+        &repo,
+        "pricing.py",
+        "def total(items):\n    return sum(items) + 1\n",
+    );
+    commit(&repo, "adjust price");
+    create_branch_at(&repo, "branch_b", base);
+    write_and_stage(
+        &repo,
+        "stats.py",
+        "def total(data, lower, upper):\n    return sum(data[lower:upper + 1])\n",
+    );
+    commit(&repo, "change bounds");
+    assert!(detect(&repo).conflicts.is_empty());
+}
+
+#[test]
+fn distinct_concurrent_edits_survive_a_shared_same_named_edit() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "pricing.py", PRICE);
+    write_and_stage(&repo, "stats.py", STATS);
+    let base = commit(&repo, "base");
+    for (branch, extra) in [("branch_a", 1), ("branch_b", 2)] {
+        create_branch_at(&repo, branch, base);
+        write_and_stage(
+            &repo,
+            "pricing.py",
+            &format!("def total(items):\n    return sum(items) + {extra}\n"),
+        );
+        write_and_stage(
+            &repo,
+            "stats.py",
+            "def total(data, lower, upper):\n    return sum(data[lower:upper + 1])\n",
+        );
+        commit(&repo, branch);
+    }
+    let report = detect(&repo);
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(
+        report.conflicts[0].unit_a.file_path,
+        Path::new("pricing.py")
+    );
+    assert_eq!(
+        report.conflicts[0].unit_b.file_path,
+        Path::new("pricing.py")
+    );
+}
+
+/// Two independent commits pick up the same migration. A different file
+/// header shifts all byte offsets, and only one branch adds a new client.
+#[test]
+fn shared_migration_is_clean_in_both_orders() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(
+        &repo,
+        "lib.py",
+        "def total(items):\n    return sum(items)\n\ndef cart():\n    return total([5])\n",
+    );
+    let base = commit(&repo, "base");
+    for branch in ["branch_a", "branch_b"] {
+        create_branch_at(&repo, branch, base);
+        write_and_stage(
+            &repo,
+            "lib.py",
+            &format!(
+                "{}def total(items, tax):\n    return sum(items) + tax\n\n\
+                 def cart():\n    return total([5], 2)\n\n\
+                 def empty():\n    return total([], 0)\n",
+                if branch == "branch_b" {
+                    "# totals\n"
+                } else {
+                    ""
+                }
+            ),
+        );
+        if branch == "branch_b" {
+            write_and_stage(
+                &repo,
+                "report.py",
+                "from lib import total\n\ndef report():\n    return total([5], 1)\n",
+            );
+        }
+        commit(&repo, branch);
+    }
+
+    for (a, b) in [("branch_a", "branch_b"), ("branch_b", "branch_a")] {
+        let report = ConflictDetector::detect(repo.workdir().unwrap(), a, b).unwrap();
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        assert_eq!(report.exit_code(), 0);
+    }
+}
+
+/// A shared patch must not hide a separate change to a different function.
+#[test]
+fn shared_edits_do_not_mask_a_stale_cross_file_caller() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(
+        &repo,
+        "lib.py",
+        "def total(items):\n    return sum(items)\n",
+    );
+    let base = commit(&repo, "base");
+    for branch in ["branch_a", "branch_b"] {
+        create_branch_at(&repo, branch, base);
+        // Both branches added this identical caller. It must stay in the
+        // graphs even when the matching addition is removed from the diffs.
+        write_and_stage(
+            &repo,
+            "report.py",
+            "from lib import total\n\ndef report():\n    return total([5])\n",
+        );
+        if branch == "branch_a" {
+            write_and_stage(
+                &repo,
+                "lib.py",
+                "def total(items, tax):\n    return sum(items) + tax\n",
+            );
+        }
+        commit(&repo, branch);
+    }
+
+    let report = detect(&repo);
+    assert_eq!(conflict_callers(&report), ["report"]);
+    let conflict = &report.conflicts[0];
+    assert!(matches!(
+        conflict.kind,
+        ConflictKind::SignatureMismatch { .. }
+    ));
+    assert_eq!(conflict.unit_a.name, "total");
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn matching_semantic_ids_do_not_hide_distinct_signatures() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(
+        &repo,
+        "lib.py",
+        "def total(items):\n    return sum(items)\n",
+    );
+    let base = commit(&repo, "base");
+    for (branch, parameter) in [("branch_a", "tax"), ("branch_b", "fee")] {
+        create_branch_at(&repo, branch, base);
+        write_and_stage(
+            &repo,
+            "lib.py",
+            &format!("def total(items, {parameter}):\n    return sum(items)\n"),
+        );
+        commit(&repo, branch);
+    }
+
+    let report = detect(&repo);
+    assert_eq!(report.conflicts.len(), 1);
+    let conflict = &report.conflicts[0];
+    assert_eq!(conflict.unit_a.id, conflict.unit_b.id);
+    assert_ne!(
+        conflict.unit_a.signature_hash,
+        conflict.unit_b.signature_hash
+    );
+    assert!(matches!(
+        conflict.kind,
+        ConflictKind::ConcurrentBodyEdit { .. }
+    ));
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn identical_text_at_distinct_paths_is_still_a_naming_collision() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "main.py", "def main():\n    pass\n");
+    let base = commit(&repo, "base");
+    for branch in ["branch_a", "branch_b"] {
+        create_branch_at(&repo, branch, base);
+        write_and_stage(
+            &repo,
+            &format!("{branch}.py"),
+            "def ping():\n    return 1\n",
+        );
+        commit(&repo, branch);
+    }
+
+    let report = detect(&repo);
+    assert_eq!(report.conflicts.len(), 1);
+    assert!(matches!(
+        report.conflicts[0].kind,
+        ConflictKind::NamingCollision { .. }
+    ));
+}
+
+#[test]
+fn divergent_new_definitions_are_paired_with_their_own_files() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "main.py", "def main():\n    pass\n");
+    let base = commit(&repo, "base");
+    for (branch, value) in [("branch_a", 1), ("branch_b", 2)] {
+        create_branch_at(&repo, branch, base);
+        for path in ["pricing.py", "stats.py"] {
+            write_and_stage(&repo, path, &format!("def total():\n    return {value}\n"));
+        }
+        write_and_stage(&repo, "shared.py", PRICE);
+        commit(&repo, branch);
+    }
+    let report = detect(&repo);
+    assert_eq!(report.conflicts.len(), 2);
+    for (finding, path) in report.conflicts.iter().zip(["pricing.py", "stats.py"]) {
+        assert!(matches!(finding.kind, ConflictKind::NamingCollision { .. }));
+        assert_eq!(finding.unit_a.file_path, Path::new(path));
+        assert_eq!(finding.unit_b.file_path, Path::new(path));
+    }
+}
+
+/// Normalized body hashes alone lose indentation in Python. The return
+/// below changes scope even though the sequence of leaf tokens is identical.
+#[test]
+fn equal_tokens_with_different_control_flow_still_require_review() {
+    let (_dir, repo) = init_temp_repo();
+    write_and_stage(&repo, "lib.py", "def check(flag):\n    return 0\n");
+    let base = commit(&repo, "base");
+    for (branch, indent) in [("branch_a", "    "), ("branch_b", "        ")] {
+        create_branch_at(&repo, branch, base);
+        write_and_stage(
+            &repo,
+            "lib.py",
+            &format!("def check(flag):\n    if flag:\n        flag = False\n{indent}return 1\n"),
+        );
+        commit(&repo, branch);
+    }
+
+    let report = detect(&repo);
+    assert_eq!(report.conflicts.len(), 1);
+    assert!(matches!(
+        report.conflicts[0].kind,
+        ConflictKind::ConcurrentBodyEdit { .. }
+    ));
+    assert_eq!(report.exit_code(), 2);
+}
+
 /// zen-bridge#47 shape: branch A adds new cross-file callers of an existing
 /// helper; branch B renames the helper and updates every caller that existed
 /// at base. After merge, exactly A's new calls dangle. Neither new caller is

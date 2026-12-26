@@ -3,17 +3,29 @@
 # break each other, then run `nex check` on them (and on a harmless control).
 #
 #   sh examples/merge-risk-demo.sh            # repo goes in a new temp dir
-#   sh examples/merge-risk-demo.sh ./demo     # or in a directory you name
+#   sh examples/merge-risk-demo.sh ./demo     # must be a new directory
 #
-# Needs `git` and `nex` on PATH (set NEX=/path/to/nex to use another binary).
+# Needs Git with `merge-tree --write-tree` and `nex` on PATH.
+# Set NEX=/path/to/nex to use another binary.
 set -eu
 
 NEX="${NEX:-nex}"
-DIR="${1:-$(mktemp -d 2>/dev/null || mktemp -d -t nexdemo)}"
-mkdir -p "$DIR"
+case "$NEX" in
+    /*|?:/*) ;;
+    */*) NEX="$PWD/$NEX" ;;
+esac
+if [ "$#" -gt 0 ]; then
+    DIR="$1"
+    mkdir -- "$DIR" || { echo "Use a new, empty demo directory." >&2; exit 1; }
+else
+    DIR=$(mktemp -d 2>/dev/null || mktemp -d -t nexdemo)
+fi
+unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+unset GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 cd "$DIR"
 
-git init -q -b main
+git init -q -b main --template=
 git config user.email demo@example.com
 git config user.name "nex demo"
 git config core.autocrlf false
@@ -76,17 +88,31 @@ git checkout -q main
 echo "Demo repo: $DIR"
 echo
 echo "== git merge-tree feature/a feature/b (does git see a conflict?)"
-if git merge-tree --write-tree feature/a feature/b >/dev/null 2>&1; then
-    echo "git: merges cleanly"
-else
-    echo "git: textual conflict"
+if ! git merge-tree --write-tree feature/a feature/b >/dev/null; then
+    echo "Expected a clean merge. Check Git's error and merge-tree support." >&2
+    exit 1
 fi
+echo "git: merges cleanly"
 echo
 echo "== nex check feature/a feature/b (expected: exit 1, 3 errors)"
-set +e
-"$NEX" check feature/a feature/b
-echo "exit $?"
+status=0
+report=$("$NEX" check feature/a feature/b) || status=$?
+printf '%s\nexit %s\n' "$report" "$status"
+count() {
+    printf '%s\n' "$report" | grep -c "^\\[ERROR\\] $1:" || true
+}
+if [ "$status" -ne 1 ] || [ "$(count SignatureMismatch)" -ne 2 ] ||
+    [ "$(count DeletedDependency)" -ne 1 ] ||
+    ! printf '%s\n' "$report" | grep -Eq '^Errors: +3[[:space:]]*$'; then
+    echo "Expected two signature mismatches and one deleted dependency." >&2
+    exit 1
+fi
 echo
 echo "== nex check feature/b feature/c (control; expected: exit 0)"
-"$NEX" check feature/b feature/c
-echo "exit $?"
+report=$("$NEX" check feature/b feature/c)
+printf '%s\nexit 0\n' "$report"
+if ! printf '%s\n' "$report" | grep -Eq '^Errors: +0[[:space:]]*$'; then
+    echo "Expected a clean control report." >&2
+    exit 1
+fi
+echo "PASS: both checks matched expectations."

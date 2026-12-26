@@ -24,9 +24,12 @@ use crate::github_pipeline::{
     assess_github_status,
 };
 use crate::start_pipeline::{StartReport, StartStepStatus};
-use nex_core::{ChangeKind, ConflictKind, ConflictReport, SemanticDiff, Severity};
+use nex_core::{
+    ChangeKind, ConflictKind, ConflictReport, SemanticConflict, SemanticDiff, Severity,
+};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 pub fn format_demo_report(report: &DemoReport, format: &str) -> String {
@@ -421,38 +424,68 @@ fn format_report_insights_json(report: &ConflictReport) -> String {
         .unwrap_or_else(|err| format!("{{\"error\": \"{err}\"}}"))
 }
 
-fn format_report_sarif(report: &ConflictReport) -> String {
-    let rules = report
-        .conflicts
-        .iter()
-        .map(|conflict| {
-            json!({
-                "id": conflict_kind_rule_id(&conflict.kind),
-                "name": conflict_kind_label(&conflict.kind),
-                "shortDescription": {
-                    "text": conflict_kind_label(&conflict.kind),
-                },
-                "fullDescription": {
-                    "text": conflict.description,
-                },
-                "help": {
-                    "text": conflict
-                        .suggestion
-                        .clone()
-                        .unwrap_or_else(|| "Review the semantic conflict and reconcile the branches before merge.".to_string()),
-                },
-                "properties": {
-                    "tags": ["semantic-merge", "multi-agent", "nexum-graph"],
-                }
-            })
-        })
-        .collect::<Vec<_>>();
+// Preserve the original rule/name fingerprint unless it names different
+// file pairs in this report. Paths survive line shifts and body edits.
+fn sarif_fingerprints(conflicts: &[SemanticConflict]) -> impl Iterator<Item = String> {
+    let mut unique_pair = HashMap::new();
+    let mut keys = Vec::with_capacity(conflicts.len());
+    for conflict in conflicts {
+        let key = format!(
+            "{}:{}:{}",
+            conflict_kind_rule_id(&conflict.kind),
+            conflict.unit_a.qualified_name,
+            conflict.unit_b.qualified_name
+        );
+        let mut paths = [&conflict.unit_a.file_path, &conflict.unit_b.file_path];
+        // Dependency endpoints already have fixed roles in either branch
+        // order. Only symmetric findings swap endpoints when refs reverse.
+        if matches!(
+            conflict.kind,
+            ConflictKind::NamingCollision { .. } | ConflictKind::ConcurrentBodyEdit { .. }
+        ) {
+            paths.sort_unstable();
+        }
+        let known = unique_pair.entry(key.clone()).or_insert(Some(paths));
+        if *known != Some(paths) {
+            *known = None;
+        }
+        keys.push((key, paths));
+    }
+    keys.into_iter().map(move |(key, [a, b])| {
+        if unique_pair[&key].is_some() {
+            return key;
+        }
+        // NUL cannot occur in a Git path, even when other separators do.
+        let pair = format!("{}\0{}", a.display(), b.display());
+        format!("{key}:{}", blake3::hash(pair.as_bytes()))
+    })
+}
 
+fn format_report_sarif(report: &ConflictReport) -> String {
+    // Several callers can trigger the same rule. SARIF ruleIndex addresses
+    // the driver rule table, not the position of a finding in the results.
+    let mut rules = Vec::new();
+    let mut rule_indices = HashMap::new();
     let results = report
         .conflicts
         .iter()
-        .enumerate()
-        .map(|(index, conflict)| {
+        .zip(sarif_fingerprints(&report.conflicts))
+        .map(|(conflict, fingerprint)| {
+            let id = conflict_kind_rule_id(&conflict.kind);
+            let index = *rule_indices.entry(id).or_insert_with(|| {
+                let name = conflict_kind_label(&conflict.kind);
+                let index = rules.len();
+                let (description, help) = rule_guidance(&conflict.kind);
+                rules.push(json!({
+                    "id": id,
+                    "name": name,
+                    "shortDescription": { "text": name },
+                    "fullDescription": { "text": description },
+                    "help": { "text": help },
+                    "properties": { "tags": ["semantic-merge", "multi-agent", "nexum-graph"] }
+                }));
+                index
+            });
             let mut locations = vec![json!({
                 "physicalLocation": {
                     "artifactLocation": {
@@ -473,7 +506,7 @@ fn format_report_sarif(report: &ConflictReport) -> String {
             }
 
             json!({
-                "ruleId": conflict_kind_rule_id(&conflict.kind),
+                "ruleId": id,
                 "ruleIndex": index,
                 "level": severity_sarif_level(conflict.severity),
                 "message": {
@@ -481,12 +514,7 @@ fn format_report_sarif(report: &ConflictReport) -> String {
                 },
                 "locations": locations,
                 "partialFingerprints": {
-                    "primaryLocationLineHash": format!(
-                        "{}:{}:{}",
-                        conflict_kind_rule_id(&conflict.kind),
-                        conflict.unit_a.qualified_name,
-                        conflict.unit_b.qualified_name
-                    ),
+                    "primaryLocationLineHash": fingerprint,
                 },
                 "properties": {
                     "branchA": report.branch_a,
@@ -521,6 +549,31 @@ fn format_report_sarif(report: &ConflictReport) -> String {
     .unwrap_or_else(|err| format!("{{\"error\": \"{err}\"}}"))
 }
 
+fn rule_guidance(kind: &ConflictKind) -> (&'static str, &'static str) {
+    match kind {
+        ConflictKind::SignatureMismatch { .. } => (
+            "A caller depends on a definition whose signature changed on the other branch.",
+            "Check each caller against the new signature and update its arguments as needed.",
+        ),
+        ConflictKind::BrokenReference { .. } | ConflictKind::DeletedDependency { .. } => (
+            "A dependency was removed or renamed on the other branch.",
+            "Update the remaining references or restore the missing definition.",
+        ),
+        ConflictKind::ConcurrentBodyEdit { .. } => (
+            "Both branches changed the same definition.",
+            "Reconcile the edits and check the resulting behavior.",
+        ),
+        ConflictKind::NamingCollision { .. } => (
+            "Both branches added a definition with the same qualified name.",
+            "Check the scopes and rename or combine the definitions where needed.",
+        ),
+        ConflictKind::InterfaceDrift { .. } => (
+            "An interface changed independently of its implementation.",
+            "Align the implementation with the updated interface.",
+        ),
+    }
+}
+
 fn join_changes(changes: &[ChangeKind]) -> String {
     changes
         .iter()
@@ -535,6 +588,41 @@ fn change_label(change: &ChangeKind) -> &'static str {
         ChangeKind::BodyChanged => "body",
         ChangeKind::DocChanged => "docs",
     }
+}
+
+// For dependency findings the detector always puts the changed definition
+// first, even when it comes from the second ref on the command line.
+fn unit_labels<'a>(report: &'a ConflictReport, kind: &ConflictKind) -> (&'a str, &'a str) {
+    match kind {
+        ConflictKind::SignatureMismatch { .. } => ("Definition", "Caller"),
+        ConflictKind::DeletedDependency { .. } => ("Removed", "Dependent"),
+        _ => (&report.branch_a, &report.branch_b),
+    }
+}
+
+fn unit_location(unit: &SemanticUnit) -> String {
+    // Git paths can contain terminal control characters and newlines.
+    let mut path = String::new();
+    for ch in unit.file_path.to_string_lossy().chars() {
+        if ch.is_control() {
+            path.extend(ch.escape_default());
+        } else {
+            path.push(ch);
+        }
+    }
+    format!("{} ({path})", unit.qualified_name)
+}
+
+fn github_locations(report: &ConflictReport, conflict: &SemanticConflict) -> String {
+    let (first, second) = unit_labels(report, &conflict.kind);
+    let cell = |text: &str| text.replace('|', "\\|").replace('`', "&#96;");
+    format!(
+        "{} `{}`<br>{} `{}`",
+        cell(first),
+        cell(&unit_location(&conflict.unit_a)),
+        cell(second),
+        cell(&unit_location(&conflict.unit_b)),
+    )
 }
 
 fn format_report_text(report: &ConflictReport) -> String {
@@ -588,6 +676,9 @@ fn format_report_text(report: &ConflictReport) -> String {
             conflict_kind_label(&conflict.kind),
             conflict.description
         );
+        let (first, second) = unit_labels(report, &conflict.kind);
+        let _ = writeln!(output, "  {first}: {}", unit_location(&conflict.unit_a));
+        let _ = writeln!(output, "  {second}: {}", unit_location(&conflict.unit_b));
         if let Some(suggestion) = &conflict.suggestion {
             let _ = writeln!(output, "  Suggestion: {suggestion}");
         }
@@ -642,16 +733,17 @@ fn format_report_github(report: &ConflictReport) -> String {
     if !report.conflicts.is_empty() {
         let _ = writeln!(output);
         let _ = writeln!(output, "## Conflicts");
-        let _ = writeln!(output, "| # | Severity | Kind | Description |");
-        let _ = writeln!(output, "|---|----------|------|-------------|");
+        let _ = writeln!(output, "| # | Severity | Kind | Description | Locations |");
+        let _ = writeln!(output, "|---|----------|------|-------------|-----------|");
         for (index, conflict) in report.conflicts.iter().enumerate() {
             let _ = writeln!(
                 output,
-                "| {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} |",
                 index + 1,
                 severity_title(conflict.severity),
                 conflict_kind_label(&conflict.kind),
-                conflict.description
+                conflict.description,
+                github_locations(report, conflict)
             );
         }
     }
@@ -1088,6 +1180,7 @@ fn format_report_html(report: &ConflictReport) -> String {
     } else {
         conflicts.push_str("<div class=\"card-grid\">");
         for conflict in &report.conflicts {
+            let (first, second) = unit_labels(report, &conflict.kind);
             let _ = writeln!(
                 conflicts,
                 "<article class=\"item-card tone-{tone}\"><div class=\"item-head\"><span class=\"badge {tone}\">{severity}</span><span class=\"meta\">{kind}</span></div><h3>{description}</h3><p><strong>{branch_a}:</strong> {unit_a}<br><strong>{branch_b}:</strong> {unit_b}</p>{suggestion}</article>",
@@ -1095,10 +1188,10 @@ fn format_report_html(report: &ConflictReport) -> String {
                 severity = escape_html(severity_title(conflict.severity)),
                 kind = escape_html(conflict_kind_label(&conflict.kind)),
                 description = escape_html(&conflict.description),
-                branch_a = escape_html(&report.branch_a),
-                branch_b = escape_html(&report.branch_b),
-                unit_a = escape_html(&conflict.unit_a.qualified_name),
-                unit_b = escape_html(&conflict.unit_b.qualified_name),
+                branch_a = escape_html(first),
+                branch_b = escape_html(second),
+                unit_a = escape_html(&unit_location(&conflict.unit_a)),
+                unit_b = escape_html(&unit_location(&conflict.unit_b)),
                 suggestion = conflict
                     .suggestion
                     .as_ref()

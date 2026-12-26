@@ -369,3 +369,159 @@ fn format_check_html_report_handles_clean_merge() {
     assert!(html.contains("No blocking semantic conflicts detected."));
     assert!(html.contains("good candidate for merge"));
 }
+
+#[test]
+fn dependency_reports_label_roles_when_the_second_branch_changed_the_api() {
+    let mut caller = sample_unit(2, "checkout");
+    caller.file_path = PathBuf::from("src/sales|retail\n<test>.rs");
+    let report = ConflictReport {
+        conflicts: vec![SemanticConflict {
+            kind: ConflictKind::SignatureMismatch {
+                function: [1; 32],
+                caller: caller.id,
+            },
+            severity: Severity::Error,
+            unit_a: sample_unit(1, "total"),
+            unit_b: caller,
+            description: "Branch B changed the signature of `total`.".into(),
+            suggestion: None,
+        }],
+        branch_a: "feature/client".into(),
+        branch_b: "feature/api".into(),
+        merge_base: "abc123".into(),
+    };
+
+    let text = format_report(&report, "text");
+    assert!(text.contains("Definition: total (src/lib.rs)"));
+    assert!(text.contains("Caller: checkout (src/sales|retail\\n<test>.rs)"));
+    let github = format_report(&report, "github");
+    assert!(github.contains("Caller `checkout (src/sales\\|retail\\n<test>.rs)`"));
+    let html = format_report(&report, "html");
+    assert!(html.contains("<strong>Definition:</strong> total (src/lib.rs)"));
+    assert!(
+        html.contains("<strong>Caller:</strong> checkout (src/sales|retail\\n&lt;test&gt;.rs)")
+    );
+    assert!(!html.contains("<strong>feature/client:</strong> total"));
+}
+
+#[test]
+fn sarif_reuses_each_rule_without_losing_callers_or_mixing_descriptions() {
+    let mut report = ConflictReport {
+        conflicts: vec![],
+        branch_a: "api".into(),
+        branch_b: "client".into(),
+        merge_base: "abc123".into(),
+    };
+    for (id, name) in [(2, "cart"), (3, "invoice"), (4, "preview")] {
+        let caller = sample_unit(id, name);
+        let kind = if id == 3 {
+            ConflictKind::DeletedDependency {
+                deleted: [1; 32],
+                dependent: caller.id,
+            }
+        } else {
+            ConflictKind::SignatureMismatch {
+                function: [1; 32],
+                caller: caller.id,
+            }
+        };
+        report.conflicts.push(SemanticConflict {
+            kind,
+            severity: Severity::Error,
+            unit_a: sample_unit(1, "total"),
+            unit_b: caller,
+            description: format!("Review {name}"),
+            suggestion: Some(format!("Fix {name}")),
+        });
+    }
+
+    let sarif: Value = serde_json::from_str(&format_report(&report, "sarif")).unwrap();
+    let run = &sarif["runs"][0];
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    let results = run["results"].as_array().unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(results.len(), 3);
+    for finding in results {
+        let index = finding["ruleIndex"].as_u64().unwrap() as usize;
+        assert_eq!(finding["ruleId"], rules[index]["id"]);
+    }
+    assert_eq!(results[0]["ruleIndex"], results[2]["ruleIndex"]);
+    assert_eq!(results[2]["message"]["text"], "Review preview");
+    assert_eq!(results[2]["properties"]["suggestion"], "Fix preview");
+    assert!(!rules[0].to_string().contains("cart"));
+}
+
+#[test]
+fn sarif_distinguishes_same_named_callers_by_location_only_when_needed() {
+    let finding = |path: &str| {
+        let mut caller = sample_unit(2, "run");
+        caller.file_path = path.into();
+        SemanticConflict {
+            kind: ConflictKind::SignatureMismatch {
+                function: [1; 32],
+                caller: caller.id,
+            },
+            severity: Severity::Error,
+            unit_a: sample_unit(1, "total"),
+            unit_b: caller,
+            description: "Review the caller".into(),
+            suggestion: None,
+        }
+    };
+    let fingerprints = |report: &ConflictReport| {
+        let sarif: Value = serde_json::from_str(&format_report(report, "sarif")).unwrap();
+        sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| {
+                result["partialFingerprints"]["primaryLocationLineHash"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut report = ConflictReport {
+        conflicts: vec![finding("sales/invoice.py")],
+        branch_a: "tax".into(),
+        branch_b: "client".into(),
+        merge_base: "abc123".into(),
+    };
+    let legacy = "nex.signature-mismatch:total:run";
+    assert_eq!(fingerprints(&report), [legacy]);
+
+    report.conflicts.push(finding("other/invoice.py"));
+    let original = fingerprints(&report);
+    assert_ne!(original[0], original[1]);
+    std::mem::swap(&mut report.branch_a, &mut report.branch_b);
+    report.conflicts.reverse();
+    report.conflicts[0].unit_b.byte_range = 99..121;
+    report.conflicts[0].unit_b.body_hash += 1;
+    assert_eq!(
+        fingerprints(&report),
+        [original[1].clone(), original[0].clone()]
+    );
+
+    report.conflicts.pop();
+    assert_eq!(fingerprints(&report), [legacy]);
+    report.conflicts.push(report.conflicts[0].clone());
+    assert_eq!(fingerprints(&report), [legacy, legacy]);
+
+    // A change in the definition path alone also distinguishes findings.
+    report.conflicts[1].unit_a.file_path = "other/lib.rs".into();
+    let original = fingerprints(&report);
+    assert_ne!(original[0], original[1]);
+
+    // Collisions, unlike dependency findings, exchange endpoints on reversal.
+    for conflict in &mut report.conflicts {
+        conflict.kind = ConflictKind::NamingCollision { name: "run".into() };
+        conflict.unit_a.qualified_name = "run".into();
+    }
+    let original = fingerprints(&report);
+    assert_ne!(original[0], original[1]);
+    for conflict in &mut report.conflicts {
+        std::mem::swap(&mut conflict.unit_a, &mut conflict.unit_b);
+    }
+    assert_eq!(fingerprints(&report), original);
+}

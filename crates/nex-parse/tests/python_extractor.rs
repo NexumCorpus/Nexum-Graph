@@ -212,6 +212,77 @@ fn extractor_reports_correct_extensions() {
     assert_eq!(extractor.extensions(), ["py"]);
 }
 
+fn targets_of_total_call(source: &str, paths: &[&str]) -> Vec<String> {
+    let extractor = py_extractor();
+    let mut units = extractor
+        .extract(Path::new("consumer.py"), source.as_bytes())
+        .unwrap();
+    for path in paths {
+        units.extend(
+            extractor
+                .extract(
+                    Path::new(path),
+                    b"def total(items):\n    return sum(items)\n",
+                )
+                .unwrap(),
+        );
+    }
+    let mut targets = Vec::new();
+    for (_, to, kind) in extractor.dependencies(&units, source.as_bytes()).unwrap() {
+        if kind == DepKind::Calls {
+            let unit = units.iter().find(|u| u.id == to).unwrap();
+            targets.push(unit.file_path.to_string_lossy().into_owned());
+        }
+    }
+    targets.sort();
+    targets
+}
+
+#[test]
+fn direct_import_resolves_duplicate_function_names_by_module() {
+    let source = "from reports.stats import total\n\ndef run():\n    return total([])\n";
+    for path in ["src/reports/stats.py", "reports/stats/__init__.py"] {
+        assert_eq!(targets_of_total_call(source, &[path, "pricing.py"]), [path]);
+        assert_eq!(targets_of_total_call(source, &["pricing.py", path]), [path]);
+    }
+}
+
+#[test]
+fn unresolved_or_indirect_calls_keep_conservative_dependencies() {
+    let paths = ["pricing.py", "stats.py"];
+    for source in [
+        "def run():\n    return total([])\n",
+        "from missing import total\n\ndef run():\n    return total([])\n",
+        "from .stats import total\n\ndef run():\n    return total([])\n",
+        "from stats import total\nfrom pricing import total\n\ndef run():\n    return total([])\n",
+        "from stats import total\n\ndef run(client):\n    return client.total([])\n",
+        "from stats import total\n\ndef run(client):\n    return total([]) + client.total([])\n",
+        "def run():\n    from stats import total\n    return total([])\n",
+    ] {
+        assert_eq!(targets_of_total_call(source, &paths), paths, "{source}");
+    }
+    let paths = ["first/stats.py", "second/stats.py"];
+    let source = "from stats import total\n\ndef run():\n    return total([])\n";
+    assert_eq!(targets_of_total_call(source, &paths), paths);
+}
+
+#[test]
+fn uncertain_bindings_do_not_narrow_call_targets() {
+    let paths = ["pricing.py", "stats.py"];
+    for rest in [
+        "from pricing import *\ndef run():\n    return total([])\n",
+        "if flag:\n    from pricing import *\ndef run():\n    return total([])\n",
+        "import pricing\ntotal = pricing.total\ndef run():\n    return total([])\n",
+        "def run(total):\n    return total([])\n",
+        "def run():\n    return [total([]) for total in helpers]\n",
+        "def run():\n    def total(items): return 0\n    return total([])\n",
+        "def run():\n    return total([])\nif (\n",
+    ] {
+        let source = format!("from stats import total\n{rest}");
+        assert_eq!(targets_of_total_call(&source, &paths), paths, "{rest}");
+    }
+}
+
 #[test]
 fn empty_file_produces_no_units() {
     let extractor = py_extractor();

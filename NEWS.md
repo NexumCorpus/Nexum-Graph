@@ -2,6 +2,26 @@
 
 Latest product-facing updates for the public repo.
 
+## Unreleased
+
+- Run [the invoice example](./examples/merge-risk-demo.py) to compare two
+  clean Git merges with the actual Python result. It checks the CLI report
+  in both branch orders and fails on an unexpected result.
+- `nex check` now resolves each ref once. When two branches independently
+  apply the same edit, the detector compares the extracted source bytes
+  before excluding it. Distinct paths and different control flow still
+  get reviewed.
+- The check compares duplicate names by file. This keeps a shared statistics
+  helper from hiding a change to a pricing function with the same name.
+  Python callers keep their own imports even when two functions look
+  identical. Wildcards and possible shadowing keep all matching targets.
+  Try the source build with `examples/merge-risk-demo.py --same-name`.
+- Text, Markdown and HTML reports show the affected units and source files.
+  Dependency findings label the caller correctly in either branch order.
+  SARIF reports share one rule per conflict kind while retaining every finding.
+- The [shell example](./examples/merge-risk-demo.sh) checks its expected
+  findings and refuses to initialize an existing directory.
+
 ## v0.2.0 (2026-10-19)
 
 First release since v0.1.0 (March 2026). Everything below was on `main` only until now.

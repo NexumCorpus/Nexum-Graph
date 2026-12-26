@@ -16,8 +16,8 @@ use nex_core::{
 };
 use nex_graph::CodeGraph;
 use nex_parse::SemanticExtractor;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Semantic conflict detector.
 ///
@@ -33,20 +33,37 @@ impl ConflictDetector {
     pub fn detect(repo_path: &Path, branch_a: &str, branch_b: &str) -> CodexResult<ConflictReport> {
         let repo =
             git2::Repository::open(repo_path).map_err(|err| CodexError::Git(err.to_string()))?;
-        let merge_base = find_merge_base(&repo, branch_a, branch_b)?;
+        // Resolve each ref once so that the merge base and both graphs describe
+        // the same commits even when a branch advances during extraction.
+        let tip_a = resolve_commit(&repo, branch_a)?;
+        let tip_b = resolve_commit(&repo, branch_b)?;
+        let merge_base = repo
+            .merge_base(tip_a, tip_b)
+            .map_err(|err| CodexError::Git(err.to_string()))?;
         let extractors: Vec<Box<dyn SemanticExtractor>> = nex_parse::default_extractors();
 
-        let graph_base = build_graph_at_ref(&repo, &merge_base.to_string(), &extractors)?;
-        let graph_a = build_graph_at_ref(&repo, branch_a, &extractors)?;
-        let graph_b = build_graph_at_ref(&repo, branch_b, &extractors)?;
+        let graph_base = snapshot(&repo, merge_base, &extractors)?.graph;
+        let a = snapshot(&repo, tip_a, &extractors)?;
+        let b = snapshot(&repo, tip_b, &extractors)?;
 
-        let diff_a = graph_base.diff(&graph_a);
-        let diff_b = graph_base.diff(&graph_b);
-        let mut conflicts = cross_reference(&diff_a, &diff_b, &graph_base, &graph_a, &graph_b);
+        let ambiguous = ambiguous_names([&graph_base, &a.graph, &b.graph]);
+        let mut diff_a = conflict_diff(&graph_base, &a.graph, &ambiguous);
+        let mut diff_b = conflict_diff(&graph_base, &b.graph, &ambiguous);
+        remove_shared_edits(&a, &b, &mut diff_a, &mut diff_b);
+        let mut conflicts = cross_reference(
+            &diff_a,
+            &diff_b,
+            &graph_base,
+            &a.graph,
+            &b.graph,
+            &ambiguous,
+        );
         conflicts.sort_by(|left, right| {
             severity_rank(left.severity)
                 .cmp(&severity_rank(right.severity))
-                .then(left.description.cmp(&right.description))
+                .then_with(|| left.description.cmp(&right.description))
+                .then_with(|| left.unit_a.file_path.cmp(&right.unit_a.file_path))
+                .then_with(|| left.unit_b.file_path.cmp(&right.unit_b.file_path))
         });
 
         Ok(ConflictReport {
@@ -58,39 +75,130 @@ impl ConflictDetector {
     }
 }
 
-/// Find the merge base between two refs.
-///
-/// Returns the merge base OID as a hex string.
-pub(crate) fn find_merge_base(
-    repo: &git2::Repository,
-    ref_a: &str,
-    ref_b: &str,
-) -> CodexResult<git2::Oid> {
-    let oid_a = repo
-        .revparse_single(ref_a)
+fn resolve_commit(repo: &git2::Repository, name: &str) -> CodexResult<git2::Oid> {
+    repo.revparse_single(name)
         .and_then(|object| object.peel_to_commit())
         .map(|commit| commit.id())
-        .map_err(|err| CodexError::Git(err.to_string()))?;
-    let oid_b = repo
-        .revparse_single(ref_b)
-        .and_then(|object| object.peel_to_commit())
-        .map(|commit| commit.id())
-        .map_err(|err| CodexError::Git(err.to_string()))?;
-
-    repo.merge_base(oid_a, oid_b)
         .map_err(|err| CodexError::Git(err.to_string()))
 }
 
-/// Build a CodeGraph from all supported files at the given ref.
-///
-/// Reuses the same collect_files + parse + graph pipeline from nex-cli.
-pub(crate) fn build_graph_at_ref(
+struct Snapshot {
+    graph: CodeGraph,
+    sources: HashMap<PathBuf, Vec<u8>>,
+}
+
+impl Snapshot {
+    fn source(&self, unit: &SemanticUnit) -> Option<&[u8]> {
+        self.sources
+            .get(&unit.file_path)?
+            .get(unit.byte_range.clone())
+    }
+}
+
+fn snapshot(
     repo: &git2::Repository,
-    refspec: &str,
+    commit: git2::Oid,
     extractors: &[Box<dyn SemanticExtractor>],
-) -> CodexResult<CodeGraph> {
-    let files = collect_files_at_ref(repo, refspec, extractors)?;
-    build_graph_from_files(&files, extractors)
+) -> CodexResult<Snapshot> {
+    let files = collect_files_at_ref(repo, commit, extractors)?;
+    let graph = build_graph_from_files(&files, extractors)?;
+    let sources = files
+        .into_iter()
+        .map(|(path, bytes)| (PathBuf::from(path), bytes))
+        .collect();
+    Ok(Snapshot { graph, sources })
+}
+
+fn changed_units(diff: &SemanticDiff) -> impl Iterator<Item = &SemanticUnit> {
+    diff.added
+        .iter()
+        .chain(diff.modified.iter().map(|m| &m.after))
+}
+
+fn location(unit: &SemanticUnit) -> (&str, &Path) {
+    (&unit.qualified_name, &unit.file_path)
+}
+
+/// A unique name may move between files. Only disambiguate names that
+/// actually coexist at different paths in at least one of the three trees.
+fn ambiguous_names(graphs: [&CodeGraph; 3]) -> HashSet<&str> {
+    let mut ambiguous = HashSet::new();
+    for graph in graphs {
+        let mut paths = HashMap::new();
+        for unit in graph.units() {
+            let (name, path) = location(unit);
+            if paths.insert(name, path).is_some_and(|seen| seen != path) {
+                ambiguous.insert(name);
+            }
+        }
+    }
+    ambiguous
+}
+
+/// The public graph diff selects one representative per qualified name.
+/// During conflict checks a second definition can otherwise hide a real
+/// change (e.g. stats.total shadowing pricing.total). Recompute just those
+/// entries per file using the same diff rules. Keep the original graphs
+/// for cross-file dependency lookups.
+fn conflict_diff(base: &CodeGraph, tip: &CodeGraph, ambiguous: &HashSet<&str>) -> SemanticDiff {
+    let mut diff = base.diff(tip);
+    if ambiguous.is_empty() {
+        return diff;
+    }
+    let unique = |unit: &SemanticUnit| !ambiguous.contains(unit.qualified_name.as_str());
+    diff.added.retain(unique);
+    diff.removed.retain(unique);
+    diff.modified.retain(|m| unique(&m.after));
+    diff.moved.retain(|m| unique(&m.unit));
+
+    let mut by_file: HashMap<&Path, [CodeGraph; 2]> = HashMap::new();
+    for (index, graph) in [base, tip].into_iter().enumerate() {
+        for unit in graph.units().into_iter().filter(|unit| !unique(unit)) {
+            by_file.entry(&unit.file_path).or_default()[index].add_unit(unit.clone());
+        }
+    }
+    for [before, after] in by_file.into_values() {
+        let local = before.diff(&after);
+        diff.added.extend(local.added);
+        diff.removed.extend(local.removed);
+        diff.modified.extend(local.modified);
+    }
+    diff
+}
+
+/// A cherry-picked change can be new relative to the base on both branches.
+/// If both tips already have the same definition, neither introduces a new
+/// contract to the other. Compare the actual source: IDs omit signatures and
+/// normalized hashes can discard significant whitespace. Keep both graphs
+/// intact so shared callers still participate in checks of unrelated changes.
+fn remove_shared_edits(
+    a: &Snapshot,
+    b: &Snapshot,
+    diff_a: &mut SemanticDiff,
+    diff_b: &mut SemanticDiff,
+) {
+    let by_location: HashMap<_, _> = changed_units(diff_b)
+        .map(|unit| (location(unit), unit))
+        .collect();
+    let shared: HashSet<_> = changed_units(diff_a)
+        .filter(|left| {
+            let Some(right) = by_location.get(&location(left)) else {
+                return false;
+            };
+            left.kind == right.kind
+                && same_content(left, right)
+                && a.source(left)
+                    .zip(b.source(right))
+                    .is_some_and(|(x, y)| !x.is_empty() && x == y)
+        })
+        // IDs incorporate both the name and the path. Signature and source
+        // equality were checked explicitly above, before using them as keys.
+        .map(|unit| unit.id)
+        .collect();
+    for diff in [diff_a, diff_b] {
+        diff.added.retain(|unit| !shared.contains(&unit.id));
+        diff.modified.retain(|m| !shared.contains(&m.after.id));
+    }
 }
 
 /// Cross-reference two diffs to detect semantic conflicts.
@@ -105,7 +213,7 @@ pub(crate) fn build_graph_at_ref(
 ///   caller can survive the merge: a caller X left identical to base while the
 ///   other branch modified or removed it is superseded by the other branch's
 ///   version in a 3-way merge, so it is skipped (see `superseded_in_merge`).
-/// - For units modified in both diffs (by qualified_name):
+/// - For units modified in both diffs (at the same base location):
 ///   - Both modify body -> ConcurrentBodyEdit (Warning)
 ///   - Both modify signature -> ConcurrentBodyEdit (Error)
 /// - For units added in both diffs with same qualified_name -> NamingCollision
@@ -115,12 +223,14 @@ pub(crate) fn cross_reference(
     graph_base: &CodeGraph,
     graph_a: &CodeGraph,
     graph_b: &CodeGraph,
+    ambiguous: &HashSet<&str>,
 ) -> Vec<SemanticConflict> {
     let mut conflicts = Vec::new();
     let a_to_b = BranchPair {
         base: graph_base,
         changing: graph_a,
         dependent: graph_b,
+        ambiguous,
         changing_label: "A",
         dependent_label: "B",
     };
@@ -128,6 +238,7 @@ pub(crate) fn cross_reference(
         base: graph_base,
         changing: graph_b,
         dependent: graph_a,
+        ambiguous,
         changing_label: "B",
         dependent_label: "A",
     };
@@ -144,12 +255,11 @@ pub(crate) fn cross_reference(
 
 fn collect_files_at_ref(
     repo: &git2::Repository,
-    refspec: &str,
+    commit: git2::Oid,
     extractors: &[Box<dyn SemanticExtractor>],
 ) -> CodexResult<Vec<(String, Vec<u8>)>> {
     let commit = repo
-        .revparse_single(refspec)
-        .and_then(|object| object.peel_to_commit())
+        .find_commit(commit)
         .map_err(|err| CodexError::Git(err.to_string()))?;
     let tree = commit
         .tree()
@@ -222,17 +332,25 @@ fn build_graph_from_files(
             continue;
         };
 
-        let units = extractor.extract(Path::new(path), content)?;
-        all_units.extend(units.iter().cloned());
-        parsed_files.push((extractor_index, path.clone(), content.clone(), units));
+        let start = all_units.len();
+        all_units.extend(extractor.extract(Path::new(path), content)?);
+        parsed_files.push((extractor_index, content, start..all_units.len()));
     }
 
     let mut graph = CodeGraph::new();
     let mut all_dependencies = Vec::new();
 
-    for (extractor_index, _path, content, _units) in &parsed_files {
-        let dependencies = extractors[*extractor_index].dependencies(&all_units, content)?;
-        all_dependencies.extend(dependencies);
+    for (extractor_index, content, range) in parsed_files {
+        // The extractor sees the entire snapshot and a source buffer without
+        // its path. Equal declarations at equal offsets can match two files
+        // with different imports. Only attach edges to this file's callers.
+        let local: HashSet<_> = all_units[range].iter().map(|unit| unit.id).collect();
+        let dependencies = extractors[extractor_index].dependencies(&all_units, content)?;
+        all_dependencies.extend(
+            dependencies
+                .into_iter()
+                .filter(|(from, _, _)| local.contains(from)),
+        );
     }
 
     for unit in all_units {
@@ -251,8 +369,19 @@ struct BranchPair<'a> {
     base: &'a CodeGraph,
     changing: &'a CodeGraph,
     dependent: &'a CodeGraph,
+    ambiguous: &'a HashSet<&'a str>,
     changing_label: &'a str,
     dependent_label: &'a str,
+}
+
+impl<'a> BranchPair<'a> {
+    fn counterpart(&self, original: &SemanticUnit) -> Option<&'a SemanticUnit> {
+        if self.ambiguous.contains(original.qualified_name.as_str()) {
+            find_unit_at(self.dependent, original)
+        } else {
+            find_unit_by_name(self.dependent, &original.qualified_name)
+        }
+    }
 }
 
 /// Whether the dependent branch's copy of `caller` is superseded in a 3-way
@@ -296,7 +425,7 @@ fn push_deleted_dependency_conflicts(
     let deleted_branch = pair.changing_label;
     let dependent_branch = pair.dependent_label;
     for removed_unit in removed_units {
-        let Some(other_unit) = find_unit_by_name(other_graph, &removed_unit.qualified_name) else {
+        let Some(other_unit) = pair.counterpart(removed_unit) else {
             continue;
         };
 
@@ -347,9 +476,7 @@ fn push_signature_mismatch_conflicts(
             continue;
         }
 
-        let Some(other_unit) = find_unit_at(other_graph, &modified.before)
-            .or_else(|| find_unit_by_name(other_graph, &modified.after.qualified_name))
-        else {
+        let Some(other_unit) = pair.counterpart(&modified.before) else {
             continue;
         };
 
@@ -366,11 +493,12 @@ fn push_signature_mismatch_conflicts(
                 unit_a: modified.after.clone(),
                 unit_b: caller.clone(),
                 description: format!(
-                    "Branch {changed_branch} changed signature of `{}` but branch {caller_branch} calls it",
-                    modified.after.name
+                    "Branch {changed_branch} changed the signature of `{}`. Branch {caller_branch} calls it from `{}`.",
+                    modified.after.qualified_name, caller.qualified_name
                 ),
                 suggestion: Some(format!(
-                    "Update callers in branch {caller_branch} to match new signature"
+                    "Check `{}` against the new signature of `{}`.",
+                    caller.qualified_name, modified.after.qualified_name
                 )),
             });
         }
@@ -382,19 +510,16 @@ fn push_concurrent_modification_conflicts(
     diff_a: &SemanticDiff,
     diff_b: &SemanticDiff,
 ) {
-    let modified_a: HashMap<&str, &nex_core::ModifiedUnit> = diff_a
+    let modified_b: HashMap<_, _> = diff_b
         .modified
         .iter()
-        .map(|modified| (modified.after.qualified_name.as_str(), modified))
-        .collect();
-    let modified_b: HashMap<&str, &nex_core::ModifiedUnit> = diff_b
-        .modified
-        .iter()
-        .map(|modified| (modified.after.qualified_name.as_str(), modified))
+        .map(|modified| (location(&modified.before), modified))
         .collect();
 
-    for (name, modified_a_unit) in modified_a {
-        let Some(modified_b_unit) = modified_b.get(name).copied() else {
+    for modified_a_unit in &diff_a.modified {
+        let name = &modified_a_unit.after.qualified_name;
+        let Some(modified_b_unit) = modified_b.get(&location(&modified_a_unit.before)).copied()
+        else {
             continue;
         };
 
@@ -428,37 +553,50 @@ fn push_concurrent_modification_conflicts(
     }
 }
 
+fn added_by_name(diff: &SemanticDiff) -> HashMap<&str, BTreeMap<&Path, &SemanticUnit>> {
+    let mut groups: HashMap<&str, BTreeMap<&Path, &SemanticUnit>> = HashMap::new();
+    for unit in &diff.added {
+        let (name, path) = location(unit);
+        groups.entry(name).or_default().insert(path, unit);
+    }
+    groups
+}
+
 fn push_naming_collision_conflicts(
     conflicts: &mut Vec<SemanticConflict>,
     diff_a: &SemanticDiff,
     diff_b: &SemanticDiff,
 ) {
-    let added_a: HashMap<&str, &SemanticUnit> = diff_a
-        .added
-        .iter()
-        .map(|unit| (unit.qualified_name.as_str(), unit))
-        .collect();
-    let added_b: HashMap<&str, &SemanticUnit> = diff_b
-        .added
-        .iter()
-        .map(|unit| (unit.qualified_name.as_str(), unit))
-        .collect();
-
-    for (name, unit_a) in added_a {
-        let Some(unit_b) = added_b.get(name).copied() else {
+    let mut added_b = added_by_name(diff_b);
+    for (name, mut left) in added_by_name(diff_a) {
+        let Some(mut right) = added_b.remove(name) else {
             continue;
         };
-
-        conflicts.push(SemanticConflict {
-            kind: ConflictKind::NamingCollision {
-                name: name.to_string(),
-            },
-            severity: Severity::Error,
-            unit_a: unit_a.clone(),
-            unit_b: unit_b.clone(),
-            description: format!("Both branches added `{name}`"),
-            suggestion: Some("Rename one of the functions to avoid collision".to_string()),
+        let mut record = |unit_a: &SemanticUnit, unit_b: &SemanticUnit| {
+            conflicts.push(SemanticConflict {
+                kind: ConflictKind::NamingCollision {
+                    name: name.to_string(),
+                },
+                severity: Severity::Error,
+                unit_a: unit_a.clone(),
+                unit_b: unit_b.clone(),
+                description: format!("Both branches added `{name}`"),
+                suggestion: Some("Rename one of the functions to avoid collision".to_string()),
+            })
+        };
+        // Report each same-path collision. Preserve one name-level finding
+        // for unmatched additions on distinct paths, in stable path order.
+        left.retain(|path, unit_a| {
+            if let Some(unit_b) = right.remove(path) {
+                record(unit_a, unit_b);
+                false
+            } else {
+                true
+            }
         });
+        if let (Some(unit_a), Some(unit_b)) = (left.values().next(), right.values().next()) {
+            record(unit_a, unit_b);
+        }
     }
 }
 

@@ -10,6 +10,7 @@ The `nex-graph` and `nex-coord` layers carry infrastructure-grade correctness re
 - A signature-only change with an unchanged normalized body must preserve `SemanticUnit.id`.
 - Extractor dependency edges must only reference units emitted by the same extraction pass.
 - `dependencies(units, source)` receives every unit of the snapshot and must resolve which file `source` is from its content, never from the position of units in the slice: a file's edges must not depend on whether it is walked first. Byte-identical files each receive their edges; a source whose units are absent from `units` yields no edges.
+- For a bare Python call with multiple candidates, a single direct, absolute, unaliased module-level import can select a unique matching module or package definition. The source must parse without errors and use that symbol only as a direct callee outside imports. Wildcards, competing bindings, ambiguous paths and same-file candidates retain conservative name-based matching.
 
 ## Graph Diff Invariants
 
@@ -23,8 +24,12 @@ The `nex-graph` and `nex-coord` layers carry infrastructure-grade correctness re
 
 ## Conflict Detection Invariants
 
+- A check pins both refs to commit IDs before computing the merge base or extracting any graph.
+- When resolving dependencies from one file's source, the detector keeps only edges originating from units that file supplied. Equal declarations at equal offsets in separate files can have different imports.
+- If a qualified name occurs in distinct files within any one snapshot, conflict detection compares that name by file in all three snapshots before filtering shared edits. Unique names retain normal move matching. This is local to conflict detection and preserves the standalone graph diff contract.
+- An addition or modification common to both tips is excluded from cross-branch conflict checks only when the qualified name, path, kind, signature and body hashes, and extracted source bytes all match. A shifted byte offset is allowed. A shared signature is already present on both tips, so its callers are not treated as consumers of a different contract. The graphs remain intact when checking dependencies on other changes.
 - `DeletedDependency` and `SignatureMismatch` count a caller in the dependent branch only if that branch's copy of the caller survives a 3-way merge. A caller the dependent branch left identical to base (same file, signature and body) while the changing branch modified or removed it is superseded by the changing branch's version and is not reported.
-- Callers the dependent branch added or modified are always reported, as are callers neither branch touched.
+- For a branch-specific deletion or signature change, callers the dependent branch added or modified are always reported, as are callers neither branch touched.
 - A name-matched `SignatureChanged` entry is not reported as a `SignatureMismatch` when the changing branch still holds the base unit with unchanged signature and body at its original file; the entry is a same-named unit added elsewhere, not a change to that unit.
 
 ## Coordination / CRDT Invariants

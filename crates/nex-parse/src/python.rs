@@ -28,6 +28,8 @@ struct UnitInfo {
 struct ImportSymbol {
     local_name: String,
     module_name: String,
+    /// A direct, absolute `from module import name` at module scope.
+    direct_from: bool,
 }
 
 impl PythonExtractor {
@@ -332,12 +334,9 @@ impl SemanticExtractor for PythonExtractor {
             })
             .collect();
 
-        let mut ids_by_name: HashMap<&str, Vec<SemanticId>> = HashMap::new();
+        let mut by_name: HashMap<&str, Vec<&SemanticUnit>> = HashMap::new();
         for unit in units.iter().filter(|unit| is_python_unit(unit)) {
-            ids_by_name
-                .entry(unit.name.as_str())
-                .or_default()
-                .push(unit.id);
+            by_name.entry(unit.name.as_str()).or_default().push(unit);
         }
 
         let imports = collect_imports(root, source);
@@ -349,10 +348,10 @@ impl SemanticExtractor for PythonExtractor {
             };
 
             for (target_name, dep_kind) in &info.heritage {
-                if let Some(target_ids) = ids_by_name.get(target_name.as_str()) {
-                    for target_id in target_ids {
-                        if *target_id != unit.id {
-                            edges.insert((unit.id, *target_id, *dep_kind));
+                if let Some(targets) = by_name.get(target_name.as_str()) {
+                    for target in targets {
+                        if target.id != unit.id {
+                            edges.insert((unit.id, target.id, *dep_kind));
                         }
                     }
                 }
@@ -366,12 +365,18 @@ impl SemanticExtractor for PythonExtractor {
             };
 
             let called_names = collect_called_names(body_node, source);
-            for called_name in called_names {
-                if let Some(target_ids) = ids_by_name.get(called_name.as_str()) {
-                    for target_id in target_ids {
-                        if *target_id != unit.id {
-                            edges.insert((unit.id, *target_id, DepKind::Calls));
-                        }
+            for (called_name, direct) in called_names {
+                let Some(targets) = by_name.get(called_name.as_str()) else {
+                    continue;
+                };
+                let resolved = if direct && targets.len() > 1 {
+                    direct_import_target(&called_name, &imports, targets, &unit.file_path)
+                } else {
+                    None
+                };
+                for target in targets {
+                    if target.id != unit.id && resolved.is_none_or(|id| id == target.id) {
+                        edges.insert((unit.id, target.id, DepKind::Calls));
                     }
                 }
             }
@@ -492,7 +497,61 @@ fn collect_class_heritage(node: Node<'_>, source: &[u8]) -> Vec<(String, DepKind
 fn collect_imports(root: Node<'_>, source: &[u8]) -> Vec<ImportSymbol> {
     let mut imports = Vec::new();
     collect_imports_recursive(root, source, &mut imports);
+
+    // Prove only the easy case. Outside imports, every occurrence of this
+    // name must be the callee in a bare call. That excludes parameters,
+    // assignments, local definitions and destructuring without pretending
+    // to implement Python's scope and control-flow rules.
+    let mut candidates: HashSet<_> = imports
+        .iter()
+        .filter(|import| import.direct_from)
+        .map(|import| import.local_name.clone())
+        .collect();
+    if root.has_error() {
+        candidates.clear();
+    } else {
+        retain_bare_calls(root, source, &mut candidates);
+    }
+    for import in &mut imports {
+        import.direct_from &= candidates.contains(&import.local_name);
+    }
     imports
+}
+
+fn retain_bare_calls(node: Node<'_>, source: &[u8], candidates: &mut HashSet<String>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let mut cursor = node.walk();
+    match node.kind() {
+        "import_from_statement" | "import_statement" | "future_import_statement" => {
+            // A star can replace any explicit binding, even in a conditional.
+            if node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "wildcard_import")
+            {
+                candidates.clear();
+            }
+        }
+        "identifier" => {
+            let bare = node.parent().is_some_and(|parent| {
+                parent.kind() == "call" && parent.child_by_field_name("function") == Some(node)
+            });
+            if !bare {
+                match node.utf8_text(source) {
+                    Ok(name) => {
+                        candidates.remove(name);
+                    }
+                    Err(_) => candidates.clear(),
+                }
+            }
+        }
+        _ => {
+            for child in node.named_children(&mut cursor) {
+                retain_bare_calls(child, source, candidates);
+            }
+        }
+    }
 }
 
 fn collect_imports_recursive(node: Node<'_>, source: &[u8], imports: &mut Vec<ImportSymbol>) {
@@ -527,6 +586,7 @@ fn import_symbols_from_statement(node: Node<'_>, source: &[u8]) -> Vec<ImportSym
                             imports.push(ImportSymbol {
                                 local_name,
                                 module_name,
+                                direct_from: false,
                             });
                         }
                     }
@@ -535,6 +595,7 @@ fn import_symbols_from_statement(node: Node<'_>, source: &[u8]) -> Vec<ImportSym
                             imports.push(ImportSymbol {
                                 local_name: root_name(&module_name).to_string(),
                                 module_name,
+                                direct_from: false,
                             });
                         }
                     }
@@ -567,6 +628,7 @@ fn import_symbols_from_statement(node: Node<'_>, source: &[u8]) -> Vec<ImportSym
                             imports.push(ImportSymbol {
                                 local_name,
                                 module_name: format!("{module_name}.{imported_name}"),
+                                direct_from: false,
                             });
                         }
                     }
@@ -575,6 +637,10 @@ fn import_symbols_from_statement(node: Node<'_>, source: &[u8]) -> Vec<ImportSym
                             imports.push(ImportSymbol {
                                 local_name: tail_name(&imported_name).to_string(),
                                 module_name: format!("{module_name}.{imported_name}"),
+                                direct_from: !module_name.starts_with('.')
+                                    && node
+                                        .parent()
+                                        .is_some_and(|parent| parent.kind() == "module"),
                             });
                         }
                     }
@@ -587,18 +653,51 @@ fn import_symbols_from_statement(node: Node<'_>, source: &[u8]) -> Vec<ImportSym
     }
 }
 
-fn collect_called_names(node: Node<'_>, source: &[u8]) -> HashSet<String> {
+/// Narrow a bare call only for a unique explicit binding and a unique
+/// matching module file. Multiple roots or competing imports fall back
+/// to the usual conservative name-based dependencies.
+fn direct_import_target(
+    name: &str,
+    imports: &[ImportSymbol],
+    targets: &[&SemanticUnit],
+    caller_path: &Path,
+) -> Option<SemanticId> {
+    let mut bindings = imports.iter().filter(|import| import.local_name == name);
+    let binding = bindings.next()?;
+    if !binding.direct_from
+        || bindings.next().is_some()
+        || targets.iter().any(|u| u.file_path == caller_path)
+    {
+        return None;
+    }
+    let (module, _) = binding.module_name.rsplit_once('.')?;
+    let module: std::path::PathBuf = module.split('.').collect();
+    let file = module.with_extension("py");
+    let package = module.join("__init__.py");
+    let mut matches = targets.iter().filter(|unit| {
+        unit.qualified_name == name
+            && (unit.file_path.ends_with(&file) || unit.file_path.ends_with(&package))
+    });
+    let target = matches.next()?;
+    matches.next().is_none().then_some(target.id)
+}
+
+fn collect_called_names(node: Node<'_>, source: &[u8]) -> HashSet<(String, bool)> {
     let mut names = HashSet::new();
     collect_called_names_recursive(node, source, &mut names);
     names
 }
 
-fn collect_called_names_recursive(node: Node<'_>, source: &[u8], names: &mut HashSet<String>) {
+fn collect_called_names_recursive(
+    node: Node<'_>,
+    source: &[u8],
+    names: &mut HashSet<(String, bool)>,
+) {
     if node.kind() == "call"
         && let Some(function_node) = node.child_by_field_name("function")
         && let Some(name) = callee_name(function_node, source)
     {
-        names.insert(name);
+        names.insert((name, function_node.kind() == "identifier"));
     }
 
     let mut cursor = node.walk();
