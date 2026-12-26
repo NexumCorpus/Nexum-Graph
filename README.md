@@ -1,10 +1,11 @@
 # Nexum Graph
 
-**Catch a broken caller before the merge.** `nex check` compares two Git refs and
-their common ancestor. It follows dependencies across files in Python, TypeScript,
-TSX and Rust. The check runs locally without a model, account or server.
+`nex check` flags risky calls across branches without running your code.
+[See the invoice example](examples/merge-risk-demo.py) or [run it locally](#run-the-example).
 
-[Run the example](#run-the-example) · [Check your branches](#check-your-branches) · [GitHub Actions](#github-actions) · [Releases](https://github.com/NexumCorpus/Nexum-Graph/releases) · [MIT](./LICENSE)
+It compares two Git refs with their common ancestor and follows dependencies
+across files in Python, TypeScript, TSX and Rust. The check runs locally
+without a model, account or server. [MIT license](./LICENSE).
 
 ## A clean merge that breaks an invoice
 
